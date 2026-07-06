@@ -174,3 +174,8 @@ cython_debug/
 
 # Visual Studio Code
 .vscode/
+
+# Checkpoints
+output_topk3/
+output_topk6/
+output_topk16/

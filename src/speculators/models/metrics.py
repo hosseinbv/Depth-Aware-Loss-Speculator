@@ -4,7 +4,6 @@ import torch
 
 _EPS = 1e-5
 
-
 def compute_accuracy_single_step(
     pred_ids: torch.Tensor,  # shape: [1, seq_len]
     target_ids: torch.Tensor,  # shape: [1, seq_len]
@@ -272,3 +271,120 @@ def loss_function(
 
     batch_loss = torch.sum(elementwise_loss, dim=1) / denominator  # shape: [1]
     return batch_loss.mean()  # shape: []
+
+
+def make_depth_weights(
+    T: int,
+    block_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    gamma: float = 4.0,
+    mode: str = "decay",
+) -> torch.Tensor:
+    """Create DFlash depth weights. Position 0 is anchor, so weight is 0."""
+    pos_idx = torch.arange(T, device=device) % block_size
+    valid = pos_idx != 0
+
+    if mode == "decay":
+        weights = torch.exp(-((pos_idx - 1).clamp(min=0)).to(dtype) / gamma)
+    elif mode == "flat":
+        weights = torch.ones_like(pos_idx, dtype=dtype)
+    elif mode == "increase":
+        denom = max(block_size - 2, 1)
+        weights = 1.0 + ((pos_idx - 1).clamp(min=0)).to(dtype) / denom
+    else:
+        raise ValueError(f"Unknown depth_weight_mode={mode}")
+
+    weights = weights * valid.to(dtype)
+    return weights.view(1, T)
+
+def dtopk_margin_loss_function(
+    draft_logits: torch.Tensor,
+    target_logits: torch.Tensor,
+    loss_mask: torch.Tensor,
+    block_size: int,
+    gamma: float = 4.0,
+    topk_k: int = 128,
+    temperature: float = 1.0,
+    topk_lambda: float = 1.0,
+    margin_lambda: float = 0.02,
+    depth_weight_mode: str = "decay",
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Depth-aware Top-K margin distillation loss.
+
+    draft_logits: [B, T, V]
+    target_logits: [B, T, V]
+    loss_mask: [B, T]
+    """
+
+    B, T, V = draft_logits.shape
+    K = min(topk_k, V)
+
+    # Hard CE target = verifier argmax.
+    hard_targets = torch.argmax(target_logits, dim=-1)
+
+    ce_per_pos = torch.nn.functional.cross_entropy(
+        draft_logits.reshape(B * T, V),
+        hard_targets.reshape(B * T),
+        reduction="none",
+        ignore_index=-100,
+    ).view(B, T)
+
+    # Teacher Top-K.
+    # Keep full logits in bf16/fp16; only cast small top-K tensors to fp32.
+    topk_values_t, topk_indices_t = torch.topk(
+        target_logits,
+        k=K,
+        dim=-1,
+    )
+    topk_values_t = topk_values_t.float()
+
+    # Student logits at teacher Top-K ids.
+    topk_values_s = torch.gather(
+        draft_logits,
+        dim=-1,
+        index=topk_indices_t,
+    ).float()
+
+    # Top-K distribution matching.
+    q_topk = torch.nn.functional.softmax(topk_values_t / temperature, dim=-1)
+    log_p_topk = torch.nn.functional.log_softmax(topk_values_s / temperature, dim=-1)
+
+    topk_per_pos = -(q_topk * log_p_topk).sum(dim=-1)
+    topk_per_pos = topk_per_pos * (temperature**2)
+
+    # Margin matching.
+    if K > 1:
+        margin_t = topk_values_t[..., :-1] - topk_values_t[..., 1:]
+        margin_s = topk_values_s[..., :-1] - topk_values_s[..., 1:]
+        margin_per_pos = ((margin_s - margin_t) ** 2).mean(dim=-1)
+    else:
+        margin_per_pos = torch.zeros_like(topk_per_pos)
+
+    # DFlash depth weights.
+    depth_w = make_depth_weights(
+        T=T,
+        block_size=block_size,
+        device=draft_logits.device,
+        dtype=torch.float32,
+        gamma=gamma,
+        mode=depth_weight_mode,
+    )
+
+    mask = loss_mask.to(torch.float32).view(B, T)
+    valid_w = mask * depth_w
+    denom = valid_w.sum(dim=1).clamp_min(_EPS)
+
+    ce_loss = ((ce_per_pos.float() * valid_w).sum(dim=1) / denom).mean()
+    topk_loss = ((topk_per_pos * valid_w).sum(dim=1) / denom).mean()
+    margin_loss = ((margin_per_pos * valid_w).sum(dim=1) / denom).mean()
+
+    total_loss = ce_loss + topk_lambda * topk_loss + margin_lambda * margin_loss
+
+    metrics = {
+        "dtopk_ce_loss": ce_loss.detach(),
+        "dtopk_topk_loss": topk_loss.detach(),
+        "dtopk_margin_loss": margin_loss.detach(),
+    }
+
+    return total_loss, metrics
